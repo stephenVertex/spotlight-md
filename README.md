@@ -79,7 +79,27 @@ On the shared `--auto` server, the sidebar also lists recently active registered
 
 ### Frontmatter card
 
-If the document begins with a metadata block of `**Label:** value` lines after the H1, they are rendered as a clean label/value card at the top of the page.
+TOML preambles delimited by `+++` are rendered as a polished metadata header instead of leaking into the article body. Common fields such as `title`, `date`, `draft`, and `[taxonomies]` tag arrays receive dedicated title, status, metadata, and tag treatments. The original `**Label:** value` block after an H1 is still supported as a compact label/value card.
+
+### Mermaid diagrams
+
+Fenced `mermaid` blocks render as diagrams in both live and static pages, and are re-rendered after in-place document updates. The browser loads the pinned Mermaid module from jsDelivr only when the page contains a diagram.
+
+````markdown
+```mermaid
+flowchart LR
+  Human --> Review --> Agent
+  Agent --> Revision --> Human
+```
+````
+
+### Local images
+
+Relative Markdown images render in `--auto` pages from the document's own directory, including nested paths such as `screenshots/processed/example.png`. Spotlight serves only supported image files below that directory through a document-scoped asset route; remote and data URLs remain unchanged.
+
+### Manual editing
+
+In `--auto` mode, right-click any rendered document block to open manual mode at that location. The block is replaced by an inline editor containing its exact Markdown source; save with the button or `Cmd`/`Ctrl` + `Enter`, and cancel with `Escape`. Saves use an optimistic source check, so an external file change is reported as a conflict instead of being overwritten.
 
 ### Live reload
 

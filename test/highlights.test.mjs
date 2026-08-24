@@ -310,6 +310,83 @@ test("rendered pages include a fixed spotlight-md version badge", () => {
   assert.match(source, /\.spotlight-brand \{\s*position: fixed;/);
 });
 
+test("TOML preambles render as metadata instead of document prose", async (t) => {
+  const source = `+++
+title = "Introducing spotlight-md"
+date = 2026-08-23
+draft = true
+[taxonomies]
+tags = ["markdown", "developer-tools", "ai", "collaboration"]
++++
+
+spotlight-md is a local Markdown review server.
+
+## Why I Built It
+`;
+  const { url } = await registerDoc(t, source);
+  const page = await (await fetch(url)).text();
+
+  assert.match(page, /<title>Introducing spotlight-md<\/title>/);
+  assert.match(page, /class="frontmatter frontmatter-toml" data-pos="1:1-8:1"/);
+  assert.match(page, /class="fm-title"[^>]*>Introducing spotlight-md<\/div>/);
+  assert.match(page, /class="fm-status draft">Draft<\/span>/);
+  assert.match(page, /class="fm-label">Date<\/span>/);
+  assert.equal((page.match(/class="fm-tag"/g) || []).length, 4);
+  assert.doesNotMatch(page, /<main class="content">[\s\S]*?\+\+\+\s+title\s*=/);
+  assert.match(page, /<h2 data-pos="11:1-12:1" id="why-i-built-it">Why I Built It<\/h2>/);
+});
+
+test("Mermaid fences load the pinned renderer and remain live-reloadable", async (t) => {
+  const { url } = await registerDoc(t, "# Diagram\n\n```mermaid\ngraph TD\n  A --> B\n```\n");
+  const page = await (await fetch(url)).text();
+
+  assert.match(page, /<pre class="mermaid" data-pos="3:1-/);
+  assert.match(page, /graph TD/);
+  assert.doesNotMatch(page, /<pre class="mermaid"[^>]*><code>/);
+  assert.match(page, /mermaid@11\.17\.0\/dist\/mermaid\.esm\.min\.mjs/);
+  assert.match(page, /window\.__renderMermaid/);
+  assert.match(page, /if \(window\.__renderMermaid\) window\.__renderMermaid\(\)/);
+});
+
+test("manual mode reads and safely replaces a right-clicked source range", async (t) => {
+  const originalDocument = "# Manual\n\nParagraph with **bold** text.\n\n## Next\n\nKeep this.\n";
+  const { inputPath, url } = await registerDoc(t, originalDocument);
+  const content = await (await fetch(`${url}/__content__`)).json();
+  const paragraph = content.bodyHtml.match(/<p data-pos="([^"]+)">Paragraph with <strong>bold<\/strong> text\.<\/p>/);
+  assert.ok(paragraph, "rendered blocks expose source positions");
+  const position = paragraph[1];
+
+  let response = await fetch(`${url}/__manual_edit__`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "inspect", position }),
+  });
+  assert.equal(response.status, 200);
+  const inspected = await response.json();
+  assert.equal(inspected.source, "Paragraph with **bold** text.\n");
+
+  const replacement = "Updated directly with **bold** Markdown.\n";
+  response = await fetch(`${url}/__manual_edit__`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "save", position, original: inspected.source, replacement }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(readFileSync(inputPath, "utf8"), /Updated directly with \*\*bold\*\* Markdown\./);
+  assert.match(await (await fetch(url)).text(), /Updated directly with <strong>bold<\/strong> Markdown\./);
+
+  response = await fetch(`${url}/__manual_edit__`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "save", position, original: inspected.source, replacement: "Overwrite\n" }),
+  });
+  assert.equal(response.status, 409, "a stale editor must not overwrite newer source");
+
+  const page = await (await fetch(url)).text();
+  assert.match(page, /content\.addEventListener\('contextmenu'/);
+  assert.match(page, /className = 'manual-editor'/);
+});
+
 // ── Review features layered on the daemon (suggestions, claims, directives) ──
 
 async function registerDoc(t, contents) {
@@ -328,8 +405,35 @@ async function registerDoc(t, contents) {
     rmSync(dir, { recursive: true, force: true });
   });
   await waitForServer(registration.url);
-  return { env, inputPath, url: registration.url, sessionId: registration.sessionId };
+  return { dir, env, inputPath, url: registration.url, sessionId: registration.sessionId };
 }
+
+test("relative Markdown images render through a document-scoped asset route", async (t) => {
+  const { dir, url } = await registerDoc(t, [
+    "# Images",
+    "",
+    "![Local screenshot](sample%20image.png)",
+    "",
+    "![Remote image](https://example.com/remote.png)",
+    "",
+  ].join("\n"));
+  const imageBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+  writeFileSync(join(dir, "sample image.png"), imageBytes);
+
+  const page = await (await fetch(url)).text();
+  const localSource = page.match(/<img src="([^"]+)"[^>]*alt="Local screenshot"/);
+  assert.ok(localSource, "renders the local Markdown image");
+  assert.match(localSource[1], /\/__assets__\/[A-Za-z0-9_-]+$/);
+  assert.match(page, /<img src="https:\/\/example\.com\/remote\.png"[^>]*alt="Remote image"/);
+
+  const imageResponse = await fetch(new URL(localSource[1], url));
+  assert.equal(imageResponse.status, 200);
+  assert.equal(imageResponse.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await imageResponse.arrayBuffer()), imageBytes);
+
+  const escaped = Buffer.from("../outside.png").toString("base64url");
+  assert.equal((await fetch(`${url}/__assets__/${escaped}`)).status, 403, "does not serve files above the document directory");
+});
 
 test("suggested edits propose via CLI, approve splices the source, reject leaves it untouched", async (t) => {
   const { env, inputPath, url, sessionId } = await registerDoc(t, "# Doc\n\nThe quick brown fox.\n\nA second sentence stays put.\n");

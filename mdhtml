@@ -7,7 +7,7 @@
 // Zero dependencies. Node 18+.
 
 import { readFileSync, writeFileSync, watchFile, unwatchFile, statSync, mkdirSync, realpathSync, unlinkSync, chmodSync } from "node:fs";
-import { resolve, dirname, basename, extname, join } from "node:path";
+import { resolve, dirname, basename, extname, join, relative, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { createServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
@@ -362,6 +362,60 @@ function findAnchor(raw, anchor) {
   return m ? { index: m.index, length: m[0].length } : null;
 }
 
+function parseSourceRange(position) {
+  const match = String(position || "").match(/^(\d+):(\d+)-(\d+):(\d+)$/);
+  if (!match) return null;
+  const values = match.slice(1).map(Number);
+  if (values.some((value) => !Number.isSafeInteger(value) || value < 1)) return null;
+  const [startLine, startColumn, endLine, endColumn] = values;
+  if (endLine < startLine || (endLine === startLine && endColumn < startColumn)) return null;
+  return { startLine, startColumn, endLine, endColumn };
+}
+
+// Pandoc source positions use one-based Unicode code-point columns. Convert
+// those to JavaScript string offsets while accepting an end position one line
+// beyond EOF (which Pandoc may emit for a final fenced/list block).
+function sourceOffset(raw, lineNumber, columnNumber) {
+  const lines = raw.split("\n");
+  if (lineNumber === lines.length + 1 && columnNumber === 1) return raw.length;
+  if (lineNumber < 1 || lineNumber > lines.length) return null;
+  const line = lines[lineNumber - 1];
+  const codePoints = Array.from(line);
+  if (columnNumber > codePoints.length + 1) return null;
+  let offset = 0;
+  for (let index = 0; index < lineNumber - 1; index++) offset += lines[index].length + 1;
+  return offset + codePoints.slice(0, columnNumber - 1).join("").length;
+}
+
+function locateSourceRange(raw, position) {
+  const range = parseSourceRange(position);
+  if (!range) return null;
+  const start = sourceOffset(raw, range.startLine, range.startColumn);
+  const end = sourceOffset(raw, range.endLine, range.endColumn);
+  if (start === null || end === null || end < start || end - start > 512 * 1024) return null;
+  return { start, end, text: raw.slice(start, end) };
+}
+
+function readManualSource(sessionId, position) {
+  const session = requireActiveSession(sessionId);
+  const raw = readFileSync(session.path, "utf8");
+  const located = locateSourceRange(raw, position);
+  if (!located) return { error: "invalid or stale source position" };
+  return { position, source: located.text };
+}
+
+function applyManualSourceEdit(sessionId, position, original, replacement) {
+  const session = requireActiveSession(sessionId);
+  const raw = readFileSync(session.path, "utf8");
+  const located = locateSourceRange(raw, position);
+  if (!located) return { error: "invalid or stale source position" };
+  if (located.text !== original) return { error: "the document changed while manual mode was open" };
+  if (typeof replacement !== "string" || replacement.length > 512 * 1024) return { error: "replacement is too large" };
+  const updated = raw.slice(0, located.start) + replacement + raw.slice(located.end);
+  writeFileSync(session.path, updated);
+  return { applied: true };
+}
+
 // Accept a suggestion: splice its anchor→replacement into the raw markdown of
 // the session's document (first occurrence), then mark it accepted. Returns
 // { suggestion, applied: true } on success, or { error } describing why the
@@ -525,14 +579,39 @@ function escapeHtml(s) {
 }
 
 // ── TOC extraction ─────────────────────────────────────────────────────────
+function stripSourceWrapperSpans(html) {
+  const spanStack = [];
+  return html.replace(/<span\b[^>]*>|<\/span>/gi, (tag) => {
+    if (/^<\/span/i.test(tag)) {
+      const sourceWrapper = spanStack.pop();
+      return sourceWrapper ? "" : tag;
+    }
+    const sourceWrapper = /\bdata-wrapper="1"/.test(tag);
+    spanStack.push(sourceWrapper);
+    return sourceWrapper ? "" : tag;
+  });
+}
+
+function normalizeMermaidBlocks(html) {
+  // Mermaid expects its definition to be the direct text of the .mermaid
+  // element. Pandoc adds a nested <code> wrapper to fenced code blocks, which
+  // Mermaid would otherwise parse as literal "<code>" diagram syntax.
+  return html.replace(
+    /<pre\b([^>]*\bclass="[^"]*\bmermaid\b[^"]*"[^>]*)><code(?:\s[^>]*)?>([\s\S]*?)<\/code><\/pre>/gi,
+    "<pre$1>$2</pre>",
+  );
+}
+
 function extractToc(html) {
-  const re = /<h([123])\s+id="([^"]+)"[^>]*>(.*?)<\/h\1>/gi;
+  const re = /<h([123])\b([^>]*)>(.*?)<\/h\1>/gi;
   const entries = [];
   let m;
   while ((m = re.exec(html)) !== null) {
+    const id = m[2].match(/\bid="([^"]+)"/i);
+    if (!id) continue;
     entries.push({
       level: parseInt(m[1]),
-      id: m[2],
+      id: id[1],
       text: m[3].replace(/<[^>]+>/g, ""),
     });
   }
@@ -551,7 +630,82 @@ function buildTocHtml(entries) {
 }
 
 // ── Frontmatter extraction ─────────────────────────────────────────────────
+function metadataLabel(key) {
+  return key
+    .replace(/^taxonomies\./, "")
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function parseTomlMetadataValue(rawValue) {
+  const value = rawValue.trim();
+  if (/^"(?:[^"\\]|\\.)*"$/.test(value)) {
+    try { return JSON.parse(value); } catch { return value.slice(1, -1); }
+  }
+  if (/^'(?:[^']|'')*'$/.test(value)) return value.slice(1, -1).replace(/''/g, "'");
+  if (/^\[.*\]$/.test(value)) {
+    try { return JSON.parse(value); }
+    catch {
+      return value.slice(1, -1).split(",").map((item) => item.trim().replace(/^(['"])(.*)\1$/, "$2")).filter(Boolean);
+    }
+  }
+  if (value === "true") return true;
+  if (value === "false") return false;
+  return value;
+}
+
+// Hugo, Zola, and several other static-site generators use a +++ delimited
+// TOML preamble. Parse its common scalar/array form and blank those lines in
+// the Pandoc input (rather than deleting them) so data-pos line numbers still
+// map exactly to the original Markdown source for manual editing.
+function extractTomlFrontmatter(rawMd) {
+  const lines = rawMd.split("\n");
+  if ((lines[0] || "").replace(/^\uFEFF/, "").trim() !== "+++") return null;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === "+++");
+  if (end === -1) return null;
+
+  const values = new Map();
+  let section = "";
+  for (let index = 1; index < end; index++) {
+    const line = lines[index].trim();
+    if (!line || line.startsWith("#")) continue;
+    const sectionMatch = line.match(/^\[([^\]]+)\]$/);
+    if (sectionMatch) { section = sectionMatch[1].trim(); continue; }
+    const pair = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/);
+    if (!pair) continue;
+    const key = section ? `${section}.${pair[1]}` : pair[1];
+    values.set(key, parseTomlMetadataValue(pair[2]));
+  }
+
+  const titleValue = values.get("title");
+  const draftValue = values.get("draft");
+  const fields = [];
+  for (const [key, value] of values) {
+    if (key === "title" || key === "draft") continue;
+    fields.push({
+      key,
+      label: metadataLabel(key),
+      value,
+      kind: Array.isArray(value) ? "list" : "value",
+    });
+  }
+  const cleaned = [...lines];
+  for (let index = 0; index <= end; index++) cleaned[index] = "";
+  return {
+    frontmatter: {
+      format: "toml",
+      title: titleValue === undefined ? null : String(titleValue),
+      draft: typeof draftValue === "boolean" ? draftValue : null,
+      fields,
+      sourcePos: `1:1-${end + 2}:1`,
+    },
+    md: cleaned.join("\n"),
+  };
+}
+
 function extractFrontmatter(rawMd) {
+  const toml = extractTomlFrontmatter(rawMd);
+  if (toml) return toml;
   const lines = rawMd.split("\n");
   let h1Idx = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -589,22 +743,51 @@ function extractFrontmatter(rawMd) {
   }
   if (current) fields.push(current);
 
-  // Remove the frontmatter block from the markdown
-  // Keep the H1 and everything after the blank line that ends the block
-  const before = lines.slice(0, blockStart).join("\n");
-  const after = lines.slice(idx).join("\n");
-  const cleanedMd = before + "\n" + after;
+  // Blank the metadata lines instead of deleting them so Pandoc's source
+  // positions continue to refer to the original source line numbers.
+  const cleaned = [...lines];
+  const metadataStart = blockStart + (lines.slice(blockStart, idx).findIndex((line) => line.trim() !== ""));
+  for (let line = metadataStart; line < idx; line++) cleaned[line] = "";
 
-  return { frontmatter: fields, md: cleanedMd };
+  return {
+    frontmatter: {
+      format: "labels",
+      title: null,
+      draft: null,
+      fields: fields.map((field) => ({ ...field, kind: "value" })),
+      sourcePos: `${metadataStart + 1}:1-${idx + 1}:1`,
+    },
+    md: cleaned.join("\n"),
+  };
 }
 
-function buildFrontmatterHtml(fields) {
-  if (!fields || fields.length === 0) return "";
-  let html = '<div class="frontmatter">\n';
-  for (const f of fields) {
-    html += `  <div class="fm-field"><span class="fm-label">${escapeHtml(f.label)}</span><span class="fm-value">${renderInlinePandoc(f.value)}</span></div>\n`;
+function buildFrontmatterHtml(frontmatter) {
+  if (!frontmatter) return "";
+  const fields = frontmatter.fields || [];
+  const classes = `frontmatter${frontmatter.format === "toml" ? " frontmatter-toml" : ""}`;
+  let html = `<section class="${classes}" data-pos="${escapeHtml(frontmatter.sourcePos || "")}" aria-label="Document metadata">\n`;
+  if (frontmatter.title || frontmatter.draft !== null) {
+    html += '  <header class="fm-header">\n';
+    html += '    <div class="fm-kicker">Document metadata';
+    if (frontmatter.draft !== null) {
+      html += `<span class="fm-status ${frontmatter.draft ? "draft" : "published"}">${frontmatter.draft ? "Draft" : "Published"}</span>`;
+    }
+    html += "</div>\n";
+    if (frontmatter.title) html += `    <div class="fm-title" role="heading" aria-level="1">${escapeHtml(frontmatter.title)}</div>\n`;
+    html += "  </header>\n";
   }
-  html += "</div>";
+  if (fields.length) html += '  <div class="fm-grid">\n';
+  for (const f of fields) {
+    html += `    <div class="fm-field"><span class="fm-label">${escapeHtml(f.label)}</span><span class="fm-value">`;
+    if (f.kind === "list" && Array.isArray(f.value)) {
+      html += '<span class="fm-tags">' + f.value.map((value) => `<span class="fm-tag">${escapeHtml(String(value))}</span>`).join("") + "</span>";
+    } else {
+      html += renderInlinePandoc(String(f.value));
+    }
+    html += "</span></div>\n";
+  }
+  if (fields.length) html += "  </div>\n";
+  html += "</section>";
   return html;
 }
 
@@ -771,36 +954,105 @@ body {
 }
 /* Frontmatter card */
 .frontmatter {
-  background: var(--bg-secondary);
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--bg-secondary) 94%, var(--accent) 6%), var(--bg-secondary));
+  border: 1px solid color-mix(in srgb, var(--border) 72%, var(--accent) 28%);
+  border-radius: 14px;
+  padding: 22px 24px;
+  margin-bottom: 36px;
+  box-shadow: 0 12px 30px rgba(0,0,0,0.16);
+}
+.frontmatter::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--accent);
+}
+.fm-header { margin-bottom: 18px; }
+.fm-kicker {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+.fm-status {
+  display: inline-flex;
+  padding: 2px 7px;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 20px 24px;
-  margin-bottom: 32px;
+  border-radius: 999px;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.fm-status.draft {
+  border-color: color-mix(in srgb, var(--think) 55%, var(--border));
+  background: color-mix(in srgb, var(--think) 12%, transparent);
+  color: var(--think);
+}
+.fm-status.published {
+  border-color: color-mix(in srgb, var(--sugg) 55%, var(--border));
+  background: color-mix(in srgb, var(--sugg) 12%, transparent);
+  color: var(--sugg);
+}
+.fm-title {
+  color: var(--heading);
+  font-size: clamp(1.45rem, 3vw, 2rem);
+  font-weight: 650;
+  line-height: 1.22;
+  letter-spacing: -0.025em;
+}
+.fm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 24px;
 }
 .fm-field {
-  display: flex;
-  gap: 12px;
-  padding: 6px 0;
+  display: grid;
+  grid-template-columns: minmax(72px, 0.42fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 9px 0;
   border-bottom: 1px solid var(--border);
   font-size: 14px;
   line-height: 1.6;
 }
-.fm-field:last-child { border-bottom: none; }
+.fm-field:nth-last-child(-n + 2) { border-bottom-color: transparent; }
 .fm-label {
-  flex-shrink: 0;
-  width: 160px;
   color: var(--text-muted);
-  font-weight: 500;
-  font-size: 13px;
+  font-weight: 650;
+  font-size: 11px;
+  letter-spacing: 0.04em;
   padding-top: 1px;
+  text-transform: uppercase;
 }
 .fm-value {
   color: var(--text);
-  flex: 1;
   min-width: 0;
 }
 .fm-value code { font-size: 0.85em; }
 .fm-value a { color: var(--link); }
+.fm-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.fm-tag {
+  display: inline-flex;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--link);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+@media (max-width: 700px) {
+  .fm-grid { grid-template-columns: 1fr; }
+  .fm-field:nth-last-child(2) { border-bottom-color: var(--border); }
+}
 /* Headings */
 h1, h2, h3, h4, h5, h6 {
   color: var(--heading);
@@ -866,6 +1118,91 @@ pre code {
   color: var(--text);
   font-size: 0.85em;
 }
+pre.mermaid {
+  display: flex;
+  min-height: 96px;
+  align-items: center;
+  justify-content: center;
+  padding: 22px;
+  background: color-mix(in srgb, var(--bg-secondary) 94%, var(--accent) 6%);
+  color: var(--text);
+}
+pre.mermaid svg { display: block; max-width: 100%; height: auto; margin: auto; }
+pre.mermaid[data-processed="true"] { overflow: auto; }
+pre.mermaid.mermaid-error { align-items: flex-start; justify-content: flex-start; color: var(--sugg-del); }
+/* Contextual source editor. Right-click any source-mapped rendered block to
+   replace it with this editor, then save the exact Markdown range in place. */
+.manual-edit-loading {
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+  border-radius: 4px;
+  cursor: progress;
+}
+.manual-editor {
+  position: relative;
+  margin: 0 0 1.2em;
+  padding: 10px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--bg-secondary);
+  box-shadow: 0 12px 34px rgba(0,0,0,0.3), 0 0 0 3px var(--accent-dim);
+}
+.manual-editor-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 7px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.07em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+.manual-editor textarea {
+  display: block;
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  outline: none;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.55 "SF Mono", "Monaco", "Cascadia Code", "Roboto Mono", Consolas, monospace;
+  tab-size: 2;
+}
+.manual-editor textarea:focus { border-color: var(--accent); }
+.manual-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+}
+.manual-editor-status {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.manual-editor-status.error { color: var(--sugg-del); }
+.manual-editor button {
+  padding: 5px 11px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-tertiary);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.manual-editor button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+.manual-editor button:hover { filter: brightness(1.08); }
+.manual-editor button:disabled { opacity: 0.55; cursor: default; }
+.manual-edit-hint { color: var(--text-muted); font-size: 9px; font-weight: 500; letter-spacing: 0; text-transform: none; }
 blockquote {
   border-left: 4px solid var(--quote-border);
   padding: 0.5em 1.2em;
@@ -1793,6 +2130,8 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
   var selPopup = null;
   var delPopup = null;
   var hideResolved = true;
+  var manualEditor = null;
+  var manualPatchQueued = false;
 
   // -- Apply a single highlight to the DOM --
   // Find the first occurrence of searchText across the document's text nodes
@@ -1804,7 +2143,7 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
         var p = node.parentElement;
         if (!p) return NodeFilter.FILTER_REJECT;
         if (p.tagName === 'MARK' && p.classList.contains('mdhtml-hl')) return NodeFilter.FILTER_REJECT;
-        if (p.closest('pre, .sidebar, .frontmatter, .fm-field, .hl-popup, .hl-delete-popup')) return NodeFilter.FILTER_REJECT;
+        if (p.closest('pre, .sidebar, .frontmatter, .fm-field, .manual-editor, .hl-popup, .hl-delete-popup')) return NodeFilter.FILTER_REJECT;
         return NodeFilter.FILTER_ACCEPT;
       }
     }, false);
@@ -2285,6 +2624,12 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
   // DOM without a full navigation, so scroll position, zoom, and text
   // selection all survive. Highlights and suggestions are re-applied after.
   function patchContent() {
+    if (manualEditor) {
+      manualPatchQueued = true;
+      manualEditor.status.textContent = 'The file changed outside manual mode. Save will check for conflicts.';
+      manualEditor.status.classList.add('error');
+      return;
+    }
     fetch(apiBase + '/__content__').then(function(r){return r.json()}).then(function(data){
       var scrollY = window.scrollY;
       if (data.title) {
@@ -2297,6 +2642,7 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
       if (toc) toc.innerHTML = data.tocHtml || '';
       window.scrollTo(0, scrollY);
       if (window.__initScrollSpy) window.__initScrollSpy();
+      if (window.__renderMermaid) window.__renderMermaid();
       if (window.__spotlightFlash) window.__spotlightFlash('Updated');
       loadAndApply();
     }).catch(function(){});
@@ -2469,9 +2815,186 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
       .catch(function(){});
   }
 
+  // -- Contextual manual mode --
+  // Right-click a rendered block to swap that block for an editor containing
+  // its exact Markdown source. Source positions come from Pandoc data-pos
+  // attributes; the server validates the original range again on save.
+  function editableBlock(target) {
+    if (!target || !target.closest) return null;
+    var selector = '.frontmatter[data-pos], h1[data-pos], h2[data-pos], h3[data-pos], h4[data-pos], h5[data-pos], h6[data-pos], p[data-pos], pre[data-pos], blockquote[data-pos], ul[data-pos], ol[data-pos], dl[data-pos], table[data-pos], figure[data-pos], hr[data-pos]';
+    return target.closest(selector);
+  }
+
+  function caretRangeAtPoint(x, y) {
+    if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x, y);
+    if (document.caretPositionFromPoint) {
+      var position = document.caretPositionFromPoint(x, y);
+      if (!position) return null;
+      var range = document.createRange();
+      range.setStart(position.offsetNode, position.offset);
+      range.collapse(true);
+      return range;
+    }
+    return null;
+  }
+
+  function visibleOffsetAtPoint(block, x, y) {
+    var caret = caretRangeAtPoint(x, y);
+    if (!caret || !block.contains(caret.startContainer)) return 0;
+    var prefix = document.createRange();
+    prefix.selectNodeContents(block);
+    try { prefix.setEnd(caret.startContainer, caret.startOffset); }
+    catch (error) { return 0; }
+    return prefix.toString().length;
+  }
+
+  function sourceCursorForVisibleOffset(source, visible, visibleOffset) {
+    var prefix = visible.slice(0, visibleOffset);
+    // Exact suffix matching gives a precise caret for ordinary prose while
+    // naturally ignoring block markers that precede it (##, -, >, etc.).
+    for (var length = Math.min(48, prefix.length); length >= 4; length--) {
+      var needle = prefix.slice(prefix.length - length);
+      var found = source.indexOf(needle);
+      if (found !== -1 && source.indexOf(needle, found + 1) === -1) return found + needle.length;
+    }
+    var ratio = visible.length ? visibleOffset / visible.length : 0;
+    return Math.max(0, Math.min(source.length, Math.round(source.length * ratio)));
+  }
+
+  function restoreManualEditor() {
+    if (!manualEditor) return;
+    var state = manualEditor;
+    manualEditor = null;
+    if (manualPatchQueued) {
+      manualPatchQueued = false;
+      patchContent();
+    } else if (state.shell.parentNode) {
+      state.shell.replaceWith(state.block);
+    }
+  }
+
+  function openManualEditor(block, x, y) {
+    if (manualEditor) { manualEditor.textarea.focus(); return; }
+    var position = block.dataset.pos;
+    if (!position) return;
+    var visible = block.innerText || block.textContent || '';
+    var visibleOffset = visibleOffsetAtPoint(block, x, y);
+    block.classList.add('manual-edit-loading');
+    fetch(apiBase + '/__manual_edit__', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({action:'inspect', position:position})
+    }).then(function(response){
+      return response.json().then(function(data){
+        if (!response.ok) throw new Error(data.error || 'Could not open manual mode');
+        return data;
+      });
+    }).then(function(data){
+      block.classList.remove('manual-edit-loading');
+      var rect = block.getBoundingClientRect();
+      var shell = document.createElement('section');
+      shell.className = 'manual-editor';
+      shell.setAttribute('aria-label', 'Manual Markdown editor');
+
+      var label = document.createElement('div');
+      label.className = 'manual-editor-label';
+      label.innerHTML = '<span>Manual mode</span><span class="manual-edit-hint">Save: \u2318/Ctrl + Enter \u00b7 Cancel: Esc</span>';
+      var textarea = document.createElement('textarea');
+      textarea.setAttribute('aria-label', 'Markdown source');
+      textarea.value = data.source;
+      textarea.style.minHeight = Math.max(88, Math.min(480, rect.height + 34)) + 'px';
+
+      var row = document.createElement('div');
+      row.className = 'manual-editor-row';
+      var status = document.createElement('span');
+      status.className = 'manual-editor-status';
+      status.textContent = 'Editing the source range at ' + position;
+      var cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = 'Cancel';
+      var save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'primary';
+      save.textContent = 'Save';
+      row.appendChild(status);
+      row.appendChild(cancel);
+      row.appendChild(save);
+      shell.appendChild(label);
+      shell.appendChild(textarea);
+      shell.appendChild(row);
+      block.replaceWith(shell);
+
+      manualEditor = {block:block, shell:shell, textarea:textarea, status:status, save:save, original:data.source, position:position};
+      var sourceCursor = sourceCursorForVisibleOffset(data.source, visible, visibleOffset);
+      textarea.focus();
+      textarea.setSelectionRange(sourceCursor, sourceCursor);
+
+      function saveEdit() {
+        if (!manualEditor) return;
+        save.disabled = true;
+        cancel.disabled = true;
+        status.classList.remove('error');
+        status.textContent = 'Saving\u2026';
+        fetch(apiBase + '/__manual_edit__', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({action:'save', position:position, original:data.source, replacement:textarea.value})
+        }).then(function(response){
+          return response.json().then(function(result){
+            if (!response.ok) throw new Error(result.error || 'Could not save');
+            return result;
+          });
+        }).then(function(){
+          manualEditor = null;
+          manualPatchQueued = false;
+          if (window.__spotlightFlash) window.__spotlightFlash('Saved');
+          patchContent();
+        }).catch(function(error){
+          save.disabled = false;
+          cancel.disabled = false;
+          status.textContent = error.message;
+          status.classList.add('error');
+          textarea.focus();
+        });
+      }
+
+      save.addEventListener('click', saveEdit);
+      cancel.addEventListener('click', restoreManualEditor);
+      textarea.addEventListener('keydown', function(event){
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          saveEdit();
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          restoreManualEditor();
+        } else if (event.key === 'Tab') {
+          event.preventDefault();
+          var start = textarea.selectionStart;
+          var end = textarea.selectionEnd;
+          textarea.setRangeText('  ', start, end, 'end');
+        }
+      });
+    }).catch(function(error){
+      block.classList.remove('manual-edit-loading');
+      if (window.__spotlightFlash) window.__spotlightFlash(error.message || 'Could not edit');
+    });
+  }
+
   // -- Events --
+  content.addEventListener('contextmenu', function(e){
+    if (e.target.closest('.manual-editor, a, button, input, textarea')) return;
+    var block = editableBlock(e.target);
+    if (!block || !content.contains(block)) return;
+    e.preventDefault();
+    removeSelPopup();
+    removeDelPopup();
+    openManualEditor(block, e.clientX, e.clientY);
+  });
+
   document.addEventListener('mouseup', function(e){
-    if (e.target.closest('.hl-popup, .hl-delete-popup, .sidebar, .spotlight-guide')) return;
+    if (e.button !== 0) return;
+    if (e.target.closest('.hl-popup, .hl-delete-popup, .manual-editor, .sidebar, .spotlight-guide')) return;
     setTimeout(function(){
       var selection = selectedHighlightData();
       removeSelPopup();
@@ -2557,6 +3080,35 @@ function buildHtml(title, bodyHtml, frontmatterHtml, tocHtml, autoMode, themeNam
   });
 })();
 </script>` : "";
+
+  // Pandoc emits fenced ```mermaid blocks as <pre class="mermaid">. Load a
+  // pinned Mermaid ESM build only when a page actually contains a diagram,
+  // and expose a hook so in-place live reloads can render newly patched nodes.
+  const mermaidScript = `<script type="module">
+(function(){
+  var mermaidPromise = null;
+  window.__renderMermaid = function(){
+    var nodes = Array.from(document.querySelectorAll('pre.mermaid:not([data-processed="true"])'));
+    if (!nodes.length) return Promise.resolve();
+    if (!mermaidPromise) {
+      mermaidPromise = import('https://cdn.jsdelivr.net/npm/mermaid@11.17.0/dist/mermaid.esm.min.mjs').then(function(module){
+        var mermaid = module.default;
+        mermaid.initialize({startOnLoad:false, theme:'dark', securityLevel:'strict'});
+        return mermaid;
+      });
+    }
+    return mermaidPromise.then(function(mermaid){
+      return mermaid.run({nodes:nodes, suppressErrors:true});
+    }).catch(function(error){
+      nodes.forEach(function(node){
+        node.classList.add('mermaid-error');
+        node.title = 'Mermaid could not render: ' + error.message;
+      });
+    });
+  };
+  window.__renderMermaid();
+})();
+</script>`;
 
   const recentDocumentsHtml = buildRecentDocumentsHtml(recentDocuments, documentRoute);
   const tocSectionHtml = tocHtml ? `${recentDocumentsHtml ? '    <div class="sidebar-section-title">On this page</div>\n' : ""}    <div class="toc">
@@ -2685,6 +3237,7 @@ ${frontmatterHtml ? frontmatterHtml + "\n" : ""}${bodyHtml}
 </div>
 ${reloadScript}
 ${scrollSpy}
+${mermaidScript}
 ${highlightScript}
 ${composerScript}
 ${zoomScript}
@@ -2699,7 +3252,7 @@ ${guideScript}
 function renderFile(inputPath) {
   const raw = readFileSync(inputPath, "utf-8");
 
-  // Extract frontmatter (bold-label metadata block after H1)
+  // Extract TOML preambles or bold-label metadata blocks.
   const { frontmatter, md: mdNoFrontmatter } = extractFrontmatter(raw);
 
   // Strip trailing whitespace per line so paragraphs reflow
@@ -2709,7 +3262,9 @@ function renderFile(inputPath) {
     .join("\n");
 
   const result = spawnSync("pandoc", [
-    "--from", "markdown+autolink_bare_uris",
+    // commonmark_x preserves the Markdown features spotlight-md relies on and
+    // can emit exact data-pos ranges for contextual source editing.
+    "--from", "commonmark_x+sourcepos+autolink_bare_uris",
     "--to", "html5",
     "--no-highlight",
     "--wrap=none",
@@ -2720,7 +3275,10 @@ function renderFile(inputPath) {
     throw new Error(`pandoc failed: ${err}`);
   }
 
-  const body = result.stdout.trim();
+  // sourcepos wraps individual words in implementation-detail spans. Keep
+  // block-level data-pos attributes for manual mode, but unwrap those spans so
+  // rendered prose and raw HTML stay as clean as the previous renderer.
+  const body = normalizeMermaidBlocks(stripSourceWrapperSpans(result.stdout.trim()));
 
   // Build frontmatter HTML
   const frontmatterHtml = frontmatter ? buildFrontmatterHtml(frontmatter) : "";
@@ -2732,7 +3290,7 @@ function renderFile(inputPath) {
   // Prefer the document's H1 as the page/tab title so tabs are findable;
   // fall back to the filename when there's no heading to use.
   const h1Entry = tocEntries.find((e) => e.level === 1);
-  const title = h1Entry ? h1Entry.text : basename(inputPath, extname(inputPath));
+  const title = frontmatter?.title || (h1Entry ? h1Entry.text : basename(inputPath, extname(inputPath)));
 
   return { title, html: body, frontmatterHtml, tocHtml };
 }
@@ -2754,6 +3312,93 @@ function virtualDocumentRoute(inputPath) {
   const renderedPath = inputPath.replace(/\.md$/i, ".html");
   const segments = renderedPath.replace(/\\/g, "/").split("/").filter(Boolean);
   return "/spotlight/" + segments.map((segment) => encodeURIComponent(segment).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)).join("/");
+}
+
+function localImageAssetUrl(document, source) {
+  const trimmed = String(source || "").trim();
+  if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("#") || /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(trimmed)) return null;
+  const pathOnly = trimmed.split(/[?#]/, 1)[0];
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(pathOnly); }
+  catch { return null; }
+  const documentDir = dirname(document.path);
+  const assetPath = resolve(documentDir, decodedPath);
+  const relativePath = relative(documentDir, assetPath);
+  if (relativePath === ".." || relativePath.split(/[\\/]/)[0] === ".." || isAbsolute(relativePath)) return null;
+  return `${document.route}/__assets__/${Buffer.from(pathOnly).toString("base64url")}`;
+}
+
+function rewriteLocalImageSources(html, document) {
+  return html.replace(/<img\b[^>]*>/gi, (tag) => tag.replace(
+    /\bsrc=(['"])(.*?)\1/i,
+    (attribute, quote, source) => {
+      const assetUrl = localImageAssetUrl(document, source);
+      return assetUrl ? `src=${quote}${assetUrl}${quote}` : attribute;
+    },
+  ));
+}
+
+const IMAGE_CONTENT_TYPES = new Map([
+  [".avif", "image/avif"],
+  [".bmp", "image/bmp"],
+  [".gif", "image/gif"],
+  [".ico", "image/x-icon"],
+  [".jpeg", "image/jpeg"],
+  [".jpg", "image/jpeg"],
+  [".png", "image/png"],
+  [".svg", "image/svg+xml"],
+  [".webp", "image/webp"],
+]);
+
+function serveDocumentImage(document, encodedSource, res) {
+  let source;
+  let decodedPath;
+  try {
+    source = Buffer.from(encodedSource, "base64url").toString("utf8");
+    decodedPath = decodeURIComponent(source.split(/[?#]/, 1)[0]);
+  } catch {
+    sendJson(res, 400, { error: "invalid image path" });
+    return;
+  }
+
+  const documentDir = realpathSync(dirname(document.path));
+  const requestedPath = resolve(documentDir, decodedPath);
+  const relativePath = relative(documentDir, requestedPath);
+  if (!source || relativePath === ".." || relativePath.split(/[\\/]/)[0] === ".." || isAbsolute(relativePath)) {
+    sendJson(res, 403, { error: "image path is outside the document directory" });
+    return;
+  }
+
+  const contentType = IMAGE_CONTENT_TYPES.get(extname(requestedPath).toLowerCase());
+  if (!contentType) {
+    sendJson(res, 415, { error: "unsupported image type" });
+    return;
+  }
+
+  let canonicalPath;
+  try { canonicalPath = realpathSync(requestedPath); }
+  catch {
+    sendJson(res, 404, { error: "image not found" });
+    return;
+  }
+  const canonicalRelative = relative(documentDir, canonicalPath);
+  if (canonicalRelative === ".." || canonicalRelative.split(/[\\/]/)[0] === ".." || isAbsolute(canonicalRelative)) {
+    sendJson(res, 403, { error: "image path is outside the document directory" });
+    return;
+  }
+  const stats = statSync(canonicalPath);
+  if (!stats.isFile()) {
+    sendJson(res, 404, { error: "image not found" });
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": stats.size,
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(readFileSync(canonicalPath));
 }
 
 function normalizeUrlPath(pathname) {
@@ -2898,7 +3543,7 @@ function createDocumentState(inputPath, theme, session, onActivity) {
 function rebuildDocument(document) {
   const rendered = renderFile(document.path);
   document.title = rendered.title;
-  document.html = rendered.html;
+  document.html = rewriteLocalImageSources(rendered.html, document);
   document.frontmatterHtml = rendered.frontmatterHtml;
   document.tocHtml = rendered.tocHtml;
   document.mtime = statSync(document.path).mtimeMs;
@@ -2938,6 +3583,12 @@ async function handleDocumentRequest(document, subpath, req, res, daemonContext)
     return;
   }
 
+  const assetMatch = subpath.match(/^\/__assets__\/([A-Za-z0-9_-]+)$/);
+  if (assetMatch && req.method === "GET") {
+    serveDocumentImage(document, assetMatch[1], res);
+    return;
+  }
+
   if (subpath === "/__session__" && req.method === "GET") {
     sendJson(res, 200, { id: document.session.id, path: document.session.path, state: document.session.state });
     return;
@@ -2949,6 +3600,39 @@ async function handleDocumentRequest(document, subpath, req, res, daemonContext)
   // Rendered fragments for in-place (no-reload) live updates.
   if (subpath === "/__content__" && req.method === "GET") {
     sendJson(res, 200, { title: document.title, bodyHtml: document.html, frontmatterHtml: document.frontmatterHtml, tocHtml: document.tocHtml });
+    return;
+  }
+  // Contextual manual mode. The browser first inspects the exact Pandoc
+  // source range for a right-clicked block, then saves it with an optimistic
+  // original-value check so concurrent file changes are never overwritten.
+  if (subpath === "/__manual_edit__" && req.method === "POST") {
+    const data = JSON.parse(await readRequestBody(req));
+    if (typeof data.position !== "string") {
+      sendJson(res, 400, { error: "source position required" });
+      return;
+    }
+    if (data.action === "inspect") {
+      const result = readManualSource(document.session.id, data.position);
+      sendJson(res, result.error ? 400 : 200, result);
+      return;
+    }
+    if (data.action === "save") {
+      if (typeof data.original !== "string" || typeof data.replacement !== "string") {
+        sendJson(res, 400, { error: "original and replacement source required" });
+        return;
+      }
+      const result = applyManualSourceEdit(document.session.id, data.position, data.original, data.replacement);
+      if (!result.applied) {
+        sendJson(res, result.error && result.error.includes("changed") ? 409 : 400, result);
+        return;
+      }
+      rebuildDocument(document);
+      daemonContext.markActive(document);
+      sendJson(res, 200, result);
+      broadcastDocument(document, "content-updated");
+      return;
+    }
+    sendJson(res, 400, { error: "action must be inspect or save" });
     return;
   }
   // Whole-document message to the AI (from the composer under the TOC).

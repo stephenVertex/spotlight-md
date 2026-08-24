@@ -2,6 +2,13 @@
 
 All notable changes to spotlight-md follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Render `+++`-delimited TOML preambles as a structured article metadata header with title, draft status, fields, and taxonomy tags.
+- Render fenced Mermaid diagrams with a pinned, lazily loaded Mermaid module, including after in-place live reloads.
+- Add contextual manual editing in `--auto` mode: right-click any source-mapped block to edit its exact Markdown range inline, with keyboard shortcuts and conflict-safe saves.
+- Render document-relative Markdown images in `--auto` pages through a MIME-aware, document-scoped asset route that blocks directory traversal and symlink escapes.
+
 ## 0.6.2 — 2026-08-17
 
 - The service root (`http://127.0.0.1:PORT/`) now renders a landing page listing every registered document, most-recently-active first, each with its title, path, and relative activity time, linking to its review route. The list patches itself in place every few seconds (no full reload) as documents are registered or touched.
