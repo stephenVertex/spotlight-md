@@ -8,6 +8,7 @@ All notable changes to spotlight-md follow [Semantic Versioning](https://semver.
 - Render fenced Mermaid diagrams with a pinned, lazily loaded Mermaid module, including after in-place live reloads.
 - Add contextual manual editing in `--auto` mode: right-click any source-mapped block to edit its exact Markdown range inline, with keyboard shortcuts and conflict-safe saves.
 - Render document-relative Markdown images in `--auto` pages through a MIME-aware, document-scoped asset route that blocks directory traversal and symlink escapes.
+- Fail fast with an actionable prerequisite error when Pandoc is unavailable before `prime`, document registration, or static export.
 
 ## 0.6.2 — 2026-08-17
 
