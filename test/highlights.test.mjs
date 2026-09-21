@@ -227,26 +227,6 @@ test("one daemon isolates registered documents and safely encodes virtual routes
   assert.equal(status.documents.length, 2);
   assert.deepEqual(new Set(status.documents.map((document) => document.path)), new Set([realpathSync(firstPath), realpathSync(secondPath)]));
 
-  rmSync(firstPath);
-  const rootPage = await (await fetch(`http://127.0.0.1:${port}/`)).text();
-  assert.match(rootPage, /1 document/, "the landing-page count includes only live sources");
-  assert.equal(rootPage.includes(first.path), false, "the landing page omits a document whose source was deleted");
-  assert.ok(rootPage.includes(second.path), "the landing page keeps documents with live sources");
-
-  const livePageAfterDeletion = await (await fetch(second.url)).text();
-  assert.equal(livePageAfterDeletion.includes(first.path), false, "document sidebars omit deleted sources");
-  assert.ok(livePageAfterDeletion.includes(second.path), "document sidebars keep live sources");
-
-  const archivedResponse = await fetch(first.url);
-  assert.equal(archivedResponse.status, 200, "cached document routes remain available as archives");
-  assert.match(await archivedResponse.text(), /Reloaded first document/);
-
-  result = cli(["status", "--port", String(port), "--json"], env);
-  assert.equal(result.status, 0, result.stderr);
-  status = JSON.parse(result.stdout);
-  assert.equal(status.documents.length, 2, "status continues to report every registration");
-  assert.ok(status.documents.some((document) => document.path === first.path && document.sessionId === first.sessionId));
-
   result = cli(["stop", "--port", String(port), "--json"], env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).ok, true);
@@ -254,6 +234,86 @@ test("one daemon isolates registered documents and safely encodes virtual routes
   result = cli(["status", "--port", String(port), "--json"], env);
   assert.equal(result.status, 1);
   assert.equal(JSON.parse(result.stdout).running, false);
+});
+
+test("deleted sources leave recent lists but remain archived and registered", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "spotlight-md-deleted-source-"));
+  const configDir = join(dir, "config");
+  const env = { SPOTLIGHT_MD_CONFIG_DIR: configDir };
+  const port = await unusedPort();
+  const deletedTitle = "deleted-source.md";
+  const liveTitle = "live-source.md";
+  const deletedPath = join(dir, deletedTitle);
+  const livePath = join(dir, liveTitle);
+  writeFileSync(deletedPath, `# ${deletedTitle}\n\nArchived document content\n`);
+  writeFileSync(livePath, `# ${liveTitle}\n\nCurrent document content\n`);
+
+  t.after(async () => {
+    cli(["stop", "--port", String(port), "--json"], env);
+    await sleep(100);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  let result = cli(["--auto", "--no-open", "--json", "--port", String(port), deletedPath], env);
+  assert.equal(result.status, 0, result.stderr);
+  const deleted = JSON.parse(result.stdout);
+
+  result = cli(["--auto", "--no-open", "--json", "--port", String(port), livePath], env);
+  assert.equal(result.status, 0, result.stderr);
+  const live = JSON.parse(result.stdout);
+
+  const rootUrl = `http://127.0.0.1:${port}/`;
+  const initialRootPage = await (await fetch(rootUrl)).text();
+  for (const marker of [deletedTitle, deleted.path, deleted.route, liveTitle, live.path, live.route]) {
+    assert.ok(initialRootPage.includes(marker), `the landing page initially lists ${marker}`);
+  }
+
+  rmSync(deletedPath);
+
+  const rootPage = await (await fetch(rootUrl)).text();
+  assert.match(rootPage, /1 document/, "the landing-page count is evaluated from live sources at render time");
+  for (const marker of [deletedTitle, deleted.path, deleted.route]) {
+    assert.equal(rootPage.includes(marker), false, `the landing page omits deleted-source marker ${marker}`);
+  }
+  for (const marker of [liveTitle, live.path, live.route]) {
+    assert.ok(rootPage.includes(marker), `the landing page keeps live-source marker ${marker}`);
+  }
+
+  const refreshResponse = await fetch(`${rootUrl}index.html`, { cache: "no-store" });
+  assert.equal(refreshResponse.status, 200);
+  assert.equal(refreshResponse.headers.get("cache-control"), "no-store");
+  const refreshPage = await refreshResponse.text();
+  for (const marker of [deletedTitle, deleted.path, deleted.route]) {
+    assert.equal(refreshPage.includes(marker), false, `the root auto-refresh response omits deleted-source marker ${marker}`);
+  }
+  for (const marker of [liveTitle, live.path, live.route]) {
+    assert.ok(refreshPage.includes(marker), `the root auto-refresh response keeps live-source marker ${marker}`);
+  }
+
+  const livePage = await (await fetch(live.url)).text();
+  for (const marker of [deletedTitle, deleted.path, deleted.route]) {
+    assert.equal(livePage.includes(marker), false, `document sidebars omit deleted-source marker ${marker}`);
+  }
+  for (const marker of [liveTitle, live.path, live.route]) {
+    assert.ok(livePage.includes(marker), `document sidebars keep live-source marker ${marker}`);
+  }
+
+  result = cli(["status", "--port", String(port), "--json"], env);
+  assert.equal(result.status, 0, result.stderr);
+  const status = JSON.parse(result.stdout);
+  assert.equal(status.documents.length, 2, "status JSON continues to report every registration");
+  assert.deepEqual(new Set(status.documents.map((document) => document.path)), new Set([deleted.path, live.path]));
+
+  const archivedResponse = await fetch(deleted.url);
+  assert.equal(archivedResponse.status, 200, "a deleted source remains available through its cached direct route");
+  assert.match(await archivedResponse.text(), /Archived document content/);
+
+  const rootAfterArchiveVisit = await (await fetch(rootUrl)).text();
+  const liveAfterArchiveVisit = await (await fetch(live.url)).text();
+  for (const marker of [deletedTitle, deleted.path, deleted.route]) {
+    assert.equal(rootAfterArchiveVisit.includes(marker), false, `archive visitation does not restore ${marker} to the landing page`);
+    assert.equal(liveAfterArchiveVisit.includes(marker), false, `archive visitation does not restore ${marker} to document sidebars`);
+  }
 });
 
 test("selection popup submit handler receives its event instead of referencing an undeclared variable", () => {
