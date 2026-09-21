@@ -3758,13 +3758,31 @@ function serveDaemon(daemonOpts) {
     document.lastActivityAt = new Date().toISOString();
   }
 
-  function recentDocuments() {
+  function sortedDocuments() {
     return [...documentsByPath.values()]
-      .sort((left, right) => right.activitySequence - left.activitySequence)
+      .sort((left, right) => right.activitySequence - left.activitySequence);
+  }
+
+  function registeredDocuments() {
+    return sortedDocuments()
       .map((document) => ({
         path: document.path,
         route: document.route,
         sessionId: document.session.id,
+        lastActivityAt: document.lastActivityAt,
+      }));
+  }
+
+  function recentDocuments() {
+    return sortedDocuments()
+      .filter((document) => {
+        try { return statSync(document.path).isFile(); }
+        catch { return false; }
+      })
+      .map((document) => ({
+        title: document.title,
+        path: document.path,
+        route: document.route,
         lastActivityAt: document.lastActivityAt,
       }));
   }
@@ -3796,7 +3814,7 @@ function serveDaemon(daemonOpts) {
       pid: process.pid,
       port: daemonOpts.port,
       startedAt,
-      documents: recentDocuments(),
+      documents: registeredDocuments(),
     };
   }
 
@@ -3866,11 +3884,8 @@ function serveDaemon(daemonOpts) {
       }
 
       if ((pathname === "/" || pathname === "/index.html") && req.method === "GET") {
-        const docs = [...documentsByPath.values()]
-          .sort((left, right) => right.activitySequence - left.activitySequence)
-          .map((document) => ({ title: document.title, route: document.route, path: document.path, lastActivityAt: document.lastActivityAt }));
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-        res.end(renderRootIndex(docs, daemonOpts.port, startedAt));
+        res.end(renderRootIndex(recentDocuments(), daemonOpts.port, startedAt));
         return;
       }
 
