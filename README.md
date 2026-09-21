@@ -75,7 +75,7 @@ Two built-in themes: **github-dark** (default) and **dracula**. Pass `--theme dr
 
 A sticky left sidebar lists all headings (h1-h3) with scroll-spy highlighting that tracks your position in the document. Click any heading to jump to it. Sections are numbered LaTeX-style (each `##` is section N, each `###` is N.M) in both the document and the TOC, so you can refer to "section 2.1" — including in whole-document messages, where the agent receives the live numbered outline to resolve the reference.
 
-On the shared `--auto` server, the sidebar also lists recently active registered documents. Each entry shows its filename and canonical path; selecting one opens its registered virtual route with that document's active review session and highlights. Registrations, document visits, source edits, and highlight activity move a document to the top of the list. Files that have not been registered with the running server are never included.
+On the shared `--auto` server, the landing page and sidebar list recently active registered documents whose source files still exist when the list is rendered. Each entry shows its filename and canonical path; selecting one opens its registered virtual route with that document's active review session and highlights. Registrations, document visits, source edits, and highlight activity move a document to the top of the list. Files that have not been registered with the running server, and registrations whose sources have been removed, are not included.
 
 ### Frontmatter card
 
@@ -110,6 +110,8 @@ In `--auto` mode, one persistent daemon watches every registered Markdown file. 
 Run `spotlight-md serve` to start the daemon in the foreground and leave it running as a long-lived service (in a terminal, under `launchd`, etc.); it refuses to start a second copy on the same port, and `status`/`stop` manage it. You don't have to: `--auto` starts the daemon on `127.0.0.1:7231` when needed, reuses it on later invocations, registers the canonical document path, opens that document’s URL, and then exits. Starting the service yourself just means every `--auto` finds it already running and returns instantly. Each document gets an encoded virtual route such as `/spotlight/Users/example/project/review.html`; spaces, Unicode, `%`, `#`, and other special characters are safely percent-encoded. A registered document keeps its own review session, live-reload channel, and highlight/suggestion state.
 
 Virtual routes are registry lookups, not filesystem path resolvers. A URL can read only a file previously registered by a local `--auto` invocation. Daemon registration and shutdown also require a random control token kept in the user-only configuration directory. Use `spotlight-md status` to see the daemon PID and registered documents, and `spotlight-md stop` to stop it cleanly. Pass the same `--port` to lifecycle commands when using a non-default port.
+
+The recent-document lists are a live-source view, not the complete registration registry. If a source is deleted after registration, it disappears from those lists, but its known direct route continues to serve the last rendered page with its associated review session for the lifetime of the running daemon. Source deletion does not unregister the document or turn that route into a `410 Gone` response; the route registration and cached page are not durable storage across daemon restarts.
 
 ### Suggested edits
 

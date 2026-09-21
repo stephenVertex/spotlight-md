@@ -4,6 +4,7 @@ All notable changes to spotlight-md follow [Semantic Versioning](https://semver.
 
 ## Unreleased
 
+- Hide registered documents whose source files have been removed from the landing page and in-document recent lists. Their known direct routes still serve the daemon's last rendered copy during the current daemon lifetime; source deletion does not unregister them or return `410 Gone`.
 - Render `+++`-delimited TOML preambles as a structured article metadata header with title, draft status, fields, and taxonomy tags.
 - Render fenced Mermaid diagrams with a pinned, lazily loaded Mermaid module, including after in-place live reloads.
 - Add contextual manual editing in `--auto` mode: right-click any source-mapped block to edit its exact Markdown range inline, with keyboard shortcuts and conflict-safe saves.
