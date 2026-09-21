@@ -227,6 +227,26 @@ test("one daemon isolates registered documents and safely encodes virtual routes
   assert.equal(status.documents.length, 2);
   assert.deepEqual(new Set(status.documents.map((document) => document.path)), new Set([realpathSync(firstPath), realpathSync(secondPath)]));
 
+  rmSync(firstPath);
+  const rootPage = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+  assert.match(rootPage, /1 document/, "the landing-page count includes only live sources");
+  assert.equal(rootPage.includes(first.path), false, "the landing page omits a document whose source was deleted");
+  assert.ok(rootPage.includes(second.path), "the landing page keeps documents with live sources");
+
+  const livePageAfterDeletion = await (await fetch(second.url)).text();
+  assert.equal(livePageAfterDeletion.includes(first.path), false, "document sidebars omit deleted sources");
+  assert.ok(livePageAfterDeletion.includes(second.path), "document sidebars keep live sources");
+
+  const archivedResponse = await fetch(first.url);
+  assert.equal(archivedResponse.status, 200, "cached document routes remain available as archives");
+  assert.match(await archivedResponse.text(), /Reloaded first document/);
+
+  result = cli(["status", "--port", String(port), "--json"], env);
+  assert.equal(result.status, 0, result.stderr);
+  status = JSON.parse(result.stdout);
+  assert.equal(status.documents.length, 2, "status continues to report every registration");
+  assert.ok(status.documents.some((document) => document.path === first.path && document.sessionId === first.sessionId));
+
   result = cli(["stop", "--port", String(port), "--json"], env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).ok, true);
