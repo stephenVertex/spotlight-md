@@ -376,6 +376,64 @@ test("prime teaches agents the session-based collaborative review loop", () => {
   assert.match(result.stdout, /Do not complete a highlight merely because you replied/);
 });
 
+test("prime reports an actionable prerequisite error when Pandoc is unavailable", () => {
+  const result = cli(["prime"], { PATH: "" });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Pandoc is required but unavailable on PATH/);
+  assert.doesNotMatch(result.stderr, /unknown pandoc error/);
+});
+
+test("auto mode checks for Pandoc before creating review state", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "spotlight-md-pandoc-"));
+  const inputPath = join(dir, "review.md");
+  const configDir = join(dir, "config");
+  const port = await unusedPort();
+  writeFileSync(inputPath, "# Review\n");
+  t.after(() => {
+    cli(["stop", "--port", String(port), "--json"], { SPOTLIGHT_MD_CONFIG_DIR: configDir });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const result = cli(["--auto", "--no-open", "--port", String(port), inputPath], {
+    PATH: "",
+    SPOTLIGHT_MD_CONFIG_DIR: configDir,
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Pandoc is required but unavailable on PATH/);
+  assert.equal(existsSync(configDir), false, "must not create daemon, registration, or session state");
+});
+
+test("static export reports the Pandoc prerequisite before writing output", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "spotlight-md-pandoc-static-"));
+  const inputPath = join(dir, "review.md");
+  const outputPath = join(dir, "review.html");
+  writeFileSync(inputPath, "# Review\n");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const result = cli(["--output", outputPath, inputPath], { PATH: "" });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Pandoc is required but unavailable on PATH/);
+  assert.equal(existsSync(outputPath), false);
+});
+
+test("non-rendering CLI commands do not require Pandoc", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "spotlight-md-pandoc-status-"));
+  const port = await unusedPort();
+  const env = { PATH: "", SPOTLIGHT_MD_CONFIG_DIR: join(dir, "config") };
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const help = cli(["--help"], env);
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /Usage:/);
+
+  const status = cli(["status", "--port", String(port), "--json"], env);
+  assert.equal(status.status, 1);
+  assert.equal(JSON.parse(status.stdout).running, false);
+  assert.doesNotMatch(status.stderr, /Pandoc/);
+});
+
 test("reports the semantic version from the release source of truth", () => {
   const expected = readFileSync(resolve(import.meta.dirname, "..", "VERSION"), "utf8").trim();
   const result = cli(["--version"], {});

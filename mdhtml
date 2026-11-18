@@ -16,6 +16,13 @@ import { DatabaseSync } from "node:sqlite";
 
 const VERSION = readFileSync(new URL("./VERSION", import.meta.url), "utf8").trim();
 
+function requirePandoc() {
+  const result = spawnSync("pandoc", ["--version"], { stdio: "ignore" });
+  if (result.status === 0) return;
+  console.error("spotlight-md: Pandoc is required but unavailable on PATH. Install Pandoc and retry.");
+  process.exit(1);
+}
+
 // ── CLI parsing ────────────────────────────────────────────────────────────
 function parseArgs(argv) {
   const opts = { auto: false, daemon: false, port: 7231, output: null, open: true, theme: "github-dark", prime: false, files: [], command: null, sessionId: null, highlightId: null, agentId: null, comment: null, anchor: null, replacement: null, wait: false, waitTimeout: 290, release: false, json: false, newSession: false };
@@ -4106,6 +4113,7 @@ if (opts.daemon) {
 
 // ── Prime: AI agent instructions ───────────────────────────────────────────
 if (opts.prime) {
+  requirePandoc();
   console.log(`# spotlight-md — Collaborative Review Guide for AI Agents
 
 spotlight-md is a human-and-agent document review service. A human reads a
@@ -4356,8 +4364,9 @@ try {
   if (opts.files.length > 1) throw new Error("exactly one Markdown file is supported per invocation");
   const inputPath = resolve(opts.files[0]);
   statSync(inputPath);
+  if (opts.auto && opts.output) throw new Error("--auto and --output cannot be combined; use -o without --auto for a static export");
+  requirePandoc();
   if (opts.auto) {
-    if (opts.output) throw new Error("--auto and --output cannot be combined; use -o without --auto for a static export");
     // Register the document with the persistent daemon (starting it if needed),
     // then hand back its virtual route. Each registered document keeps its own
     // review session, live-reload channel, and highlight/suggestion state.
